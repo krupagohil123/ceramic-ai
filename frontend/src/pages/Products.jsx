@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import axios from "axios";
 
 function Products() {
@@ -52,9 +52,35 @@ function Products() {
   // ==========================================
   // Filter products
   // ==========================================
+  const displayValue = (value) => {
+    if (value == null || value === "") {
+      return null;
+    }
+    if (Array.isArray(value)) {
+      const items = value.filter((item) => item != null && item !== "");
+      return items.length ? items.join(", ") : null;
+    }
+    return String(value);
+  };
+
+  const handleClearCatalog = async () => {
+    if (!window.confirm("Clear all extracted products and uploaded PDFs?")) {
+      return;
+    }
+    try {
+      const response = await axios.delete("http://localhost:5000/api/clear");
+      if (response.data.success) {
+        setProducts([]);
+        setError("Catalog cleared. Upload PDFs from the PDF Extraction page.");
+      }
+    } catch (err) {
+      setError(err.response?.data?.message || "Failed to clear catalog.");
+    }
+  };
+
   const filteredProducts = products.filter((product) => {
-    const productName = product.productName || "";
-    const productCode = product.productCode || "";
+    const productName = product.product_name || product.productName || "";
+    const productCode = product.sku || product.productCode || "";
     const productColl = product.collection || "";
 
     const matchesSearch =
@@ -70,6 +96,12 @@ function Products() {
 
     return matchesSearch && matchesCategory && matchesCollection;
   });
+
+  const groupedProducts = filteredProducts.reduce((groups, product) => {
+    const sourceFile = product.source_pdf || product.sourceFile || "Catalog name unavailable";
+    (groups[sourceFile] ||= []).push(product);
+    return groups;
+  }, {});
 
   // Dynamic filter options
   const categories = [
@@ -167,9 +199,14 @@ function Products() {
             <h3>Extracted products ({filteredProducts.length})</h3>
           </div>
 
-          <button className="export-button" onClick={exportJSON}>
-            ↓ Export JSON
-          </button>
+          <div className="products-toolbar-actions">
+            <button className="export-button" onClick={exportJSON}>
+              ↓ Export JSON
+            </button>
+            <button className="clear-catalog-button" type="button" onClick={handleClearCatalog}>
+              Clear / Delete
+            </button>
+          </div>
         </div>
 
         {/* SEARCH + FILTERS */}
@@ -211,113 +248,72 @@ function Products() {
           )}
         </div>
 
-        {/* TABLE */}
-        <div className="products-table-wrapper">
-          <table className="products-table">
-            <thead>
-              <tr>
-                <th>PRODUCT & CODE</th>
-                <th>CATEGORY & COLLECTION</th>
-                <th>FINISH / COLOR</th>
-                <th>SIZE / DIMENSIONS</th>
-                <th>PAGE</th>
-                <th>STATUS</th>
-              </tr>
-            </thead>
-
-            <tbody>
-              {filteredProducts.map((product, index) => (
-                <tr key={index}>
-                  {/* PRODUCT */}
-                  <td>
-                    <div className="product-name">
-                      <div className="product-image">
-                        {product.image ? (
-                          <img
-                            src={`http://localhost:5000/${product.image}`}
-                            alt={product.productName || "Product"}
-                            onError={(e) => {
-                              e.currentTarget.style.display = "none";
-                            }}
-                          />
+        <div className="catalog-product-groups">
+          {Object.entries(groupedProducts).map(([sourceFile, catalogProducts]) => (
+            <Fragment key={sourceFile}>
+              <div className="catalog-group-heading">
+                <h3>{sourceFile}</h3>
+                <span>{catalogProducts.length} products</span>
+              </div>
+              <div className="product-card-grid">
+                {catalogProducts.map((product, index) => {
+                  const image = product.product_image || product.image;
+                  const name = displayValue(product.product_name || product.productName);
+                  const sku = displayValue(product.sku || product.productCode);
+                  const fields = [
+                    ["SKU", sku],
+                    ["Collection", displayValue(product.collection)],
+                    ["Floor/Wall", displayValue(product.application)],
+                    ["Size", displayValue(product.size)],
+                    ["Actual size", displayValue(product.actual_size)],
+                    ["Finish", displayValue(product.finish)],
+                    ["Surface", displayValue(product.surface)],
+                    ["Texture", displayValue(product.texture)],
+                    ["Colour", displayValue(product.colour || product.color)],
+                    ["Design", displayValue(product.design)],
+                    ["Thickness", displayValue(product.thickness)],
+                    ["Price", displayValue(product.price)],
+                    ["Source PDF", displayValue(product.source_pdf || product.sourceFile)],
+                    ["Source Page", displayValue(product.source_page ?? product.sourcePage)],
+                  ].filter(([, value]) => value);
+                  return (
+                    <article className="product-card" key={`${sourceFile}-${product.source_page || product.sourcePage || "page"}-${index}`}>
+                      <div className="product-card-image">
+                        {image ? (
+                          <>
+                            <img
+                              src={`http://localhost:5000/${image}`}
+                              alt={name || "Extracted product"}
+                              onError={(e) => {
+                                e.currentTarget.style.display = "none";
+                                const label = e.currentTarget.parentElement?.querySelector(".missing-image-label");
+                                if (label) label.hidden = false;
+                              }}
+                            />
+                            <span className="missing-image-label" hidden>No reliable image</span>
+                          </>
                         ) : (
-                          <span>
-                            {product.productCode
-                              ? product.productCode.substring(0, 3)
-                              : product.productName
-                              ? product.productName.substring(0, 2).toUpperCase()
-                              : "PR"}
+                          <span title={product.imageReason || "No reliable product image could be matched."}>
+                            No reliable image
                           </span>
                         )}
                       </div>
-
-                      <div>
-                        <strong>{product.productName || "Name unavailable"}</strong>
-                        <span style={{ color: "#d4af37", fontWeight: "600", fontSize: "0.85rem" }}>
-                          {product.productCode ? `Code: ${product.productCode}` : "Code unavailable"}
-                        </span>
+                      <div className="product-card-body">
+                        <h4>{name || sku || "Product evidence only"}</h4>
+                        {fields.map(([label, value]) => (
+                          <div className="product-card-field" key={label}>
+                            <span>{label}</span>
+                            <strong>{value}</strong>
+                          </div>
+                        ))}
                       </div>
-                    </div>
-                  </td>
+                    </article>
+                  );
+                })}
+              </div>
+            </Fragment>
+          ))}
 
-                  {/* CATEGORY & COLLECTION */}
-                  <td>
-                    <div>
-                      <span className="category-badge">
-                        {product.category || "Category unavailable"}
-                      </span>
-                      {product.collection && (
-                        <small style={{ display: "block", marginTop: "4px", color: "#9ca3af" }}>
-                          {product.collection}
-                        </small>
-                      )}
-                    </div>
-                  </td>
-
-                  {/* FINISH */}
-                  <td>
-                    {[
-                      product.surface,
-                      ...(Array.isArray(product.finish)
-                        ? product.finish
-                        : product.finish
-                          ? [product.finish]
-                          : []),
-                      product.color,
-                    ].filter(Boolean).join(", ") || "—"}
-                  </td>
-
-                  {/* SIZE */}
-                  <td>
-                    {Array.isArray(product.size) && product.size.length > 0
-                      ? product.size.join(", ")
-                      : product.size || "—"}
-                  </td>
-
-                  {/* PAGE */}
-                  <td>
-                    <span style={{ color: "#9ca3af", fontSize: "0.85rem" }}>
-                      {product.sourcePage
-                        ? `p. ${product.sourcePage}`
-                        : Array.isArray(product.pages) && product.pages.length > 0
-                          ? `p. ${product.pages.join(", ")}`
-                          : "—"}
-                    </span>
-                  </td>
-
-                  {/* STATUS */}
-                  <td>
-                    <span className="product-status">
-                      <i></i>
-                      Extracted
-                    </span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-
-          {/* NO PRODUCTS FOUND */}
           {filteredProducts.length === 0 && (
             <div className="no-products">
               <div>⌕</div>

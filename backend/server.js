@@ -8,8 +8,12 @@ const FormData = require("form-data");
 const crypto = require("crypto");
 
 const app = express();
-const productsFilePath = path.join(__dirname, "data", "products.json");
+const productsFilePath = process.env.PRODUCTS_FILE_PATH
+  ? path.resolve(process.env.PRODUCTS_FILE_PATH)
+  : path.join(__dirname, "data", "products.json");
 const aiServiceUrl = process.env.AI_SERVICE_URL || "http://127.0.0.1:8000";
+const extractionBatches = new Map();
+const extractionCache = new Map();
 
 function loadExtractedProducts() {
   try {
@@ -35,16 +39,18 @@ function persistExtractedProducts(products) {
 
 function productIdentity(product) {
   const identityFields = [
-    product.sourceFile,
-    product.sourcePage,
-    product.productCode,
-    product.productName,
+    product.sourceFile || product.source_pdf,
+    product.sku || product.productCode,
+    product.product_name || product.productName,
     product.category,
     product.collection,
+    product.application,
     product.size,
+    product.actual_size,
     product.surface,
     product.finish,
-    product.color,
+    product.texture,
+    product.colour || product.color,
   ];
 
   return JSON.stringify(identityFields.map((value) => {
@@ -53,6 +59,60 @@ function productIdentity(product) {
     }
     return String(value ?? "").trim().toLowerCase();
   }));
+}
+
+function exactCatalogIdentity(product) {
+  const sku = String(product.sku || product.productCode || "").trim().toLowerCase();
+  const name = String(product.product_name || product.productName || "").trim().toLowerCase();
+  const collection = String(product.collection || "").trim().toLowerCase();
+  const size = String(product.size || "").trim().toLowerCase();
+  if (sku) {
+    return JSON.stringify(["sku", sku, collection, size, name]);
+  }
+  if (name && size && collection) {
+    return JSON.stringify(["named", name, collection, size]);
+  }
+  return null;
+}
+
+function annotateCrossCatalogSources(products) {
+  const groups = new Map();
+  for (const product of products) {
+    const identity = exactCatalogIdentity(product);
+    if (!identity) {
+      continue;
+    }
+    if (!groups.has(identity)) {
+      groups.set(identity, []);
+    }
+    groups.get(identity).push(product);
+  }
+  for (const group of groups.values()) {
+    const sources = [];
+    const seen = new Set();
+    for (const product of group) {
+      for (const source of product.source_files || [{
+        pdf: product.sourceFile || product.source_pdf,
+        page: product.sourcePage ?? product.source_page,
+      }]) {
+        if (!source?.pdf || source.page == null) {
+          continue;
+        }
+        const key = `${String(source.pdf).toLowerCase()}::${Number(source.page)}`;
+        if (seen.has(key)) {
+          continue;
+        }
+        seen.add(key);
+        sources.push({ pdf: source.pdf, page: Number(source.page) });
+      }
+    }
+    if (sources.length > 1) {
+      for (const product of group) {
+        product.source_files = sources;
+      }
+    }
+  }
+  return products;
 }
 
 function mergeExtractedProducts(existingProducts, incomingProducts) {
@@ -72,10 +132,50 @@ function mergeExtractedProducts(existingProducts, incomingProducts) {
     }
 
     const existingProduct = mergedProducts[existingIndex];
+    const pages = [...new Set([
+      ...(existingProduct.pages || []),
+      existingProduct.sourcePage ?? existingProduct.source_page,
+      ...(product.pages || []),
+      product.sourcePage ?? product.source_page,
+    ].filter((page) => page !== null && page !== undefined).map(Number).filter(Number.isInteger))].sort((a, b) => a - b);
+    const sourceFiles = [];
+    const seenSources = new Set();
+    for (const source of [
+      ...(existingProduct.source_files || []),
+      ...(product.source_files || []),
+      {
+        pdf: existingProduct.sourceFile || existingProduct.source_pdf,
+        page: existingProduct.sourcePage ?? existingProduct.source_page,
+      },
+      {
+        pdf: product.sourceFile || product.source_pdf,
+        page: product.sourcePage ?? product.source_page,
+      },
+    ]) {
+      if (!source?.pdf || source.page === null || source.page === undefined) {
+        continue;
+      }
+      const key = `${String(source.pdf).toLowerCase()}::${Number(source.page)}`;
+      if (seenSources.has(key)) {
+        continue;
+      }
+      seenSources.add(key);
+      sourceFiles.push({ pdf: source.pdf, page: Number(source.page) });
+    }
     mergedProducts[existingIndex] = {
       ...existingProduct,
       ...product,
-      image: product.image || existingProduct.image || null,
+      sourcePage: existingProduct.sourcePage ?? existingProduct.source_page ?? product.sourcePage ?? product.source_page ?? pages[0] ?? null,
+      source_page: existingProduct.source_page ?? existingProduct.sourcePage ?? product.source_page ?? product.sourcePage ?? pages[0] ?? null,
+      pages,
+      source_files: sourceFiles,
+      image: product.image || product.product_image || existingProduct.image || existingProduct.product_image || null,
+      product_image: product.product_image || product.image || existingProduct.product_image || existingProduct.image || null,
+      imageReason: (product.image || product.product_image)
+        ? product.imageReason ?? null
+        : (existingProduct.image || existingProduct.product_image)
+          ? existingProduct.imageReason ?? null
+          : product.imageReason || existingProduct.imageReason || null,
     };
   }
 
@@ -111,7 +211,9 @@ app.use(
 // Upload Folder Configuration
 // =====================================================
 
-const uploadDir = path.join(__dirname, "upload");
+const uploadDir = process.env.PDF_UPLOAD_DIR
+  ? path.resolve(process.env.PDF_UPLOAD_DIR)
+  : path.join(__dirname, "upload");
 
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
@@ -157,21 +259,47 @@ async function processPdfWithPython(file) {
       success: false,
       filename: filename,
       fileName,
-      status: "error",
+      status: "failed",
       products: [],
       productCount: 0,
+      product_count: 0,
       errors: ["File not found on server"],
+      error: "File not found on server",
+      failed_pages: [],
     };
   }
 
   try {
     const fileBuffer = fs.readFileSync(filePath);
+    const contentHash = crypto.createHash("sha256").update(fileBuffer).digest("hex");
+    const cacheKey = JSON.stringify([contentHash, fileName.toLowerCase()]);
+    const cachedResult = extractionCache.get(cacheKey);
+    if (cachedResult && cachedResult.products.every((product) => !product.image || fs.existsSync(path.resolve(__dirname, "..", "ai-service", product.image)))) {
+      extractionCache.delete(cacheKey);
+      extractionCache.set(cacheKey, cachedResult);
+      const products = cachedResult.products.map((product) => ({ ...product, sourceFile: fileName }));
+      return {
+        success: true,
+        filename,
+        fileName,
+        status: "success",
+        products,
+        productCount: products.length,
+        product_count: products.length,
+        errors: [],
+        pageWarnings: cachedResult.pageWarnings,
+        failed_pages: cachedResult.failedPages || [],
+        cached: true,
+      };
+    }
+
     const form = new FormData();
 
     form.append("file", fileBuffer, {
-      filename,
+      filename: fileName || filename,
       contentType: "application/pdf",
     });
+    form.append("original_filename", fileName || filename);
 
     console.log(`➡️ [AI Service] Forwarding PDF: ${filename} (${(fileBuffer.length / 1024 / 1024).toFixed(2)} MB)`);
 
@@ -184,28 +312,77 @@ async function processPdfWithPython(file) {
         },
         maxContentLength: Infinity,
         maxBodyLength: Infinity,
-        timeout: 600000, // 10 minutes timeout
+        timeout: Number(process.env.AI_EXTRACT_TIMEOUT_MS) || 300000,
       }
     );
 
     console.log(`✅ [AI Service] Extraction completed for: ${filename} (${response.data.totalProducts || 0} products)`);
 
     const products = Array.isArray(response.data?.products)
-      ? response.data.products.map((product) => ({
-          productCode: product.productCode ?? null,
-          productName: product.productName ?? null,
-          category: product.category ?? null,
-          collection: product.collection ?? null,
-          size: product.size ?? null,
-          surface: product.surface ?? null,
-          finish: product.finish ?? null,
-          color: product.color ?? null,
-          image: product.image ?? null,
-          sourceFile: fileName,
-          sourcePage: product.sourcePage ?? product.pages?.[0] ?? null,
-          pages: Array.isArray(product.pages) ? product.pages : [],
-        }))
+      ? response.data.products.map((product) => {
+          const sourcePage = product.source_page ?? product.sourcePage ?? product.pages?.[0] ?? null;
+          const image = product.product_image ?? product.image ?? null;
+          return {
+            product_name: product.product_name ?? product.productName ?? null,
+            productName: product.product_name ?? product.productName ?? null,
+            sku: product.sku ?? product.productCode ?? null,
+            productCode: product.sku ?? product.productCode ?? null,
+            collection: product.collection ?? null,
+            category: product.category ?? null,
+            application: product.application ?? null,
+            size: product.size ?? null,
+            actual_size: product.actual_size ?? null,
+            finish: product.finish ?? null,
+            surface: product.surface ?? null,
+            texture: product.texture ?? null,
+            colour: product.colour ?? product.color ?? null,
+            color: product.colour ?? product.color ?? null,
+            design: product.design ?? null,
+            thickness: product.thickness ?? null,
+            water_absorption: product.water_absorption ?? null,
+            price: product.price ?? null,
+            product_image: image,
+            image,
+            additional_images: Array.isArray(product.additional_images) ? product.additional_images : [],
+            imageReason: product.imageReason ?? null,
+            source_pdf: fileName,
+            sourceFile: fileName,
+            source_page: sourcePage,
+            sourcePage,
+            pages: Array.isArray(product.pages) ? product.pages : (sourcePage != null ? [sourcePage] : []),
+            source_files: Array.isArray(product.source_files) && product.source_files.length
+              ? product.source_files
+              : [{ pdf: fileName, page: sourcePage }],
+            confidence: product.confidence ?? null,
+            extraction_method: product.extraction_method ?? null,
+            image_extraction_method: product.image_extraction_method ?? null,
+            low_confidence: Boolean(product.low_confidence),
+          };
+        })
       : [];
+    const pageWarnings = Array.isArray(response.data?.pageWarnings) ? response.data.pageWarnings : [];
+    const failedPages = Array.isArray(response.data?.failed_pages) ? response.data.failed_pages : [];
+    if (response.data?.success === false || products.length === 0) {
+      return {
+        success: false,
+        filename,
+        fileName,
+        status: "failed",
+        products: [],
+        productCount: 0,
+        product_count: 0,
+        errors: Array.isArray(response.data?.errors) && response.data.errors.length
+          ? response.data.errors
+          : [response.data?.error || response.data?.message || "No reliable product records were extracted."],
+        error: response.data?.error || response.data?.message || "No reliable product records were extracted.",
+        pageWarnings,
+        failed_pages: failedPages,
+      };
+    }
+    extractionCache.set(cacheKey, { products, pageWarnings, failedPages });
+    if (extractionCache.size > 50) {
+      extractionCache.delete(extractionCache.keys().next().value);
+    }
 
     return {
       success: true,
@@ -214,7 +391,11 @@ async function processPdfWithPython(file) {
       status: "success",
       products,
       productCount: products.length,
+      product_count: products.length,
       errors: [],
+      pageWarnings,
+      failed_pages: failedPages,
+      cached: false,
     };
 
   } catch (error) {
@@ -227,14 +408,17 @@ async function processPdfWithPython(file) {
       success: false,
       filename: filename,
       fileName,
-      status: "error",
+      status: "failed",
       products: [],
       productCount: 0,
+      product_count: 0,
       errors: [
         error.response?.data?.detail ||
         error.message ||
         "AI service processing error",
       ],
+      error: error.response?.data?.detail || error.message || "AI service processing error",
+      failed_pages: [],
     };
   }
 }
@@ -315,7 +499,17 @@ app.post(
 // MULTI-PDF AI EXTRACTION API
 // =====================================================
 
+app.get("/api/ai-extract/:batchId/status", (req, res) => {
+  const batch = extractionBatches.get(req.params.batchId);
+  if (!batch) {
+    return res.status(404).json({ success: false, message: "Extraction batch not found" });
+  }
+  return res.json({ success: true, status: batch.status, files: batch.files });
+});
+
 app.post("/api/ai-extract", async (req, res) => {
+  let batchId;
+  let batch;
   try {
     const requestedFiles = Array.isArray(req.body?.files)
       ? req.body.files
@@ -344,64 +538,202 @@ app.post("/api/ai-extract", async (req, res) => {
     }
 
     console.log(`📚 Starting AI extraction on ${filesToProcess.length} PDF file(s)...`);
+    batchId = String(req.body?.batchId || crypto.randomUUID()).slice(0, 120);
+    batch = {
+      status: "processing",
+      files: filesToProcess.map((file) => ({
+        filename: file.filename,
+        fileName: file.fileName,
+        status: "queued",
+        productCount: 0,
+        errors: [],
+      })),
+    };
+    extractionBatches.set(batchId, batch);
 
-    // Process each PDF in its own Python request so one failure cannot stop the batch.
-    const results = [];
-    const combinedProducts = [];
+    // OCR is CPU-bound; one active PDF avoids competing Tesseract workers.
+    const results = new Array(filesToProcess.length);
+    let nextIndex = 0;
+    const processNextFile = async () => {
+      while (nextIndex < filesToProcess.length) {
+        const index = nextIndex++;
+        const file = filesToProcess[index];
+        batch.files[index] = { ...batch.files[index], status: "processing" };
 
-    for (let i = 0; i < filesToProcess.length; i++) {
-      const file = filesToProcess[i];
-      if (file.invalid) {
-        results.push({
-          success: false,
-          filename: file.filename,
-          fileName: file.fileName,
-          status: "error",
-          products: [],
-          productCount: 0,
-          errors: ["Invalid uploaded PDF identifier"],
-        });
-        continue;
+        let result;
+        if (file.invalid) {
+          result = {
+            success: false,
+            filename: file.filename,
+            fileName: file.fileName,
+            status: "error",
+            products: [],
+            productCount: 0,
+            errors: ["Invalid uploaded PDF identifier"],
+          };
+        } else {
+          console.log(`🚀 [${index + 1}/${filesToProcess.length}] Processing: ${file.filename}`);
+          result = await processPdfWithPython(file);
+        }
+
+        results[index] = result;
+        batch.files[index] = {
+          filename: result.filename,
+          fileName: result.fileName,
+          status: result.status,
+          productCount: result.productCount,
+          product_count: result.product_count || result.productCount,
+          errors: result.errors,
+          error: result.error,
+          pageWarnings: result.pageWarnings || [],
+          failed_pages: result.failed_pages || [],
+          cached: result.cached,
+        };
       }
+    };
+    await Promise.all(Array.from({ length: Math.min(1, filesToProcess.length) }, processNextFile));
 
-      const filename = file.filename;
-      console.log(`🚀 [${i + 1}/${filesToProcess.length}] Processing: ${filename}`);
-
-      const result = await processPdfWithPython(file);
-      results.push(result);
-
-      if (result.success) {
-        combinedProducts.push(...result.products);
-      }
-    }
+    const combinedProducts = results.flatMap((result) => result.success ? result.products : []);
 
     if (combinedProducts.length > 0) {
-      const mergedProducts = mergeExtractedProducts(extractedProducts, combinedProducts);
+      const mergedProducts = annotateCrossCatalogSources(
+        mergeExtractedProducts(extractedProducts, combinedProducts)
+      );
       persistExtractedProducts(mergedProducts);
       extractedProducts = mergedProducts;
     }
 
     const successfulCount = results.filter((r) => r.success).length;
     const failedCount = results.filter((r) => !r.success).length;
+    batch.status = "completed";
+    setTimeout(() => extractionBatches.delete(batchId), 30 * 60 * 1000).unref();
 
     console.log(`Extraction finished: ${successfulCount} succeeded, ${failedCount} failed. Total products: ${combinedProducts.length}`);
 
     return res.json({
       success: true,
+      batchId,
       message: "AI extraction completed",
       totalFiles: results.length,
       successfulFiles: successfulCount,
       failedFiles: failedCount,
       totalProducts: combinedProducts.length,
+      total_products: combinedProducts.length,
       products: combinedProducts,
-      files: results,
+      files: results.map((result) => ({
+        filename: result.fileName || result.filename,
+        status: result.status,
+        product_count: result.product_count || result.productCount || 0,
+        productCount: result.productCount || 0,
+        products: result.products || [],
+        failed_pages: result.failed_pages || [],
+        pageWarnings: result.pageWarnings || [],
+        error: result.error || (result.errors || [])[0] || null,
+        errors: result.errors || [],
+      })),
     });
 
   } catch (error) {
     console.error("❌ AI extraction endpoint error:", error.message);
+    if (batch) {
+      batch.status = "completed";
+      batch.error = error.message;
+      batch.files = batch.files.map((file) => file.status === "success" || file.status === "error"
+        ? file
+        : { ...file, status: "error", errors: [error.message] });
+      if (batchId) {
+        setTimeout(() => extractionBatches.delete(batchId), 30 * 60 * 1000).unref();
+      }
+    }
     return res.status(500).json({
       success: false,
       message: "AI extraction failed",
+      error: error.message,
+    });
+  }
+});
+
+// =====================================================
+// SINGLE-FILE AI EXTRACTION API
+// =====================================================
+
+app.post("/api/ai-extract-one", async (req, res) => {
+  try {
+    const file = req.body?.file;
+
+    if (!file || !file.filename) {
+      return res.status(400).json({
+        success: false,
+        message: "No file provided",
+      });
+    }
+
+    const filename = String(file.filename || "");
+    const fileName = String(file.fileName || file.filename || "");
+
+    // Security validation
+    if (
+      !filename ||
+      path.basename(filename) !== filename ||
+      !filename.toLowerCase().endsWith(".pdf")
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid PDF identifier",
+      });
+    }
+
+    console.log(`🚀 Single-file extraction: ${filename}`);
+
+    // Process only ONE PDF
+    const result = await processPdfWithPython({
+      filename,
+      fileName,
+    });
+
+    // Save this PDF's products immediately
+    if (result.success && result.products.length > 0) {
+      const mergedProducts = annotateCrossCatalogSources(
+        mergeExtractedProducts(
+          extractedProducts,
+          result.products
+        )
+      );
+
+      persistExtractedProducts(mergedProducts);
+      extractedProducts = mergedProducts;
+    }
+
+    console.log(
+      result.success
+        ? `✅ Single-file extraction completed: ${fileName} (${result.productCount} products)`
+        : `❌ Single-file extraction failed: ${fileName}`
+    );
+
+    return res.json({
+      success: result.success,
+      filename,
+      fileName,
+      status: result.status,
+      productCount: result.productCount,
+      product_count: result.product_count,
+      products: result.products,
+      errors: result.errors,
+      error: result.error,
+      pageWarnings: result.pageWarnings || [],
+      failed_pages: result.failed_pages || [],
+      cached: result.cached || false,
+    });
+
+  } catch (error) {
+    console.error(
+      "❌ Single-file extraction error:",
+      error.message
+    );
+
+    return res.status(500).json({
+      success: false,
+      message: "Single-file extraction failed",
       error: error.message,
     });
   }

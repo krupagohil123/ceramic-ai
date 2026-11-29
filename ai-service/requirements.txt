@@ -4,4 +4,5 @@ pypdf
 pymupdf
 pillow
 pytesseract
+opencv-python
 python-multipart
