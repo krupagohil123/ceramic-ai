@@ -78,7 +78,142 @@ function PDFExtraction() {
       setMessage(`Clear Error: ${err.message}`);
     }
   };
+  // =====================================================
+  // DELETE SINGLE EXTRACTED PDF
+  // =====================================================
+  const handleDeleteCatalog = async (file) => {
+    if (
+      !window.confirm(
+        `Delete "${file.fileName || file.filename}" and all its extracted data? This cannot be undone.`
+      )
+    ) {
+      return;
+    }
 
+    try {
+      const response = await fetch(
+        "http://localhost:5000/api/delete-pdf",
+        {
+          method: "DELETE",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            filename: file.filename,
+            fileName: file.fileName || file.filename,
+          }),
+        }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.message || "Failed to delete PDF"
+        );
+      }
+
+      // Remove deleted PDF from progress list
+      setFileStatuses((prev) =>
+        prev.filter(
+          (item) => item.filename !== file.filename
+        )
+      );
+
+      // Remove deleted PDF from selected local files also
+      setFiles((prev) =>
+        prev.filter(
+          (item) =>
+            item.name !==
+            (file.fileName || file.filename)
+        )
+      );
+
+      // Update extraction summary
+      setExtractSummary((prev) => {
+        if (!prev) return prev;
+
+        const deletedProductCount =
+          data.deletedProducts || 0;
+
+        return {
+          ...prev,
+          totalFiles: Math.max(
+            0,
+            (prev.totalFiles || 0) - 1
+          ),
+          successfulFiles:
+            prev.files?.some(
+              (item) =>
+                item.filename === file.filename &&
+                item.status === "success"
+            )
+              ? Math.max(
+                  0,
+                  (prev.successfulFiles || 0) - 1
+                )
+              : prev.successfulFiles,
+          failedFiles:
+            prev.files?.some(
+              (item) =>
+                item.filename === file.filename &&
+                ["error", "failed"].includes(
+                  item.status
+                )
+            )
+              ? Math.max(
+                  0,
+                  (prev.failedFiles || 0) - 1
+                )
+              : prev.failedFiles,
+          totalProducts: Math.max(
+            0,
+            (prev.totalProducts || 0) -
+              deletedProductCount
+          ),
+          products: (prev.products || []).filter(
+            (product) => {
+              const sourceFile = String(
+                product.sourceFile ||
+                  product.source_pdf ||
+                  ""
+              ).toLowerCase();
+
+              return (
+                sourceFile !==
+                String(
+                  file.fileName || file.filename
+                ).toLowerCase()
+              );
+            }
+          ),
+          files: (prev.files || []).filter(
+            (item) =>
+              item.filename !== file.filename
+          ),
+        };
+      });
+
+      setMessage(
+        `Deleted ${
+          file.fileName || file.filename
+        }: ${data.deletedProducts || 0} products and ${
+          data.deletedImages || 0
+        } images.`
+      );
+
+      setProgressStatus("");
+    } catch (err) {
+      console.error(
+        "❌ Delete catalog error:",
+        err
+      );
+
+      setMessage(
+        `Delete Error: ${err.message}`
+      );
+    }
+  };
   // =====================================================
   // AI EXTRACTION
   // ONE PDF AT A TIME
@@ -669,11 +804,42 @@ function PDFExtraction() {
                   </div>
                 </div>
 
-                <span
-                  className={`extraction-file-status ${file.status}`}
+                               <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "10px",
+                  }}
                 >
-                  {file.status}
-                </span>
+                  <span
+                    className={`extraction-file-status ${file.status}`}
+                  >
+                    {file.status}
+                  </span>
+
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() =>
+                      handleDeleteCatalog(file)
+                    }
+                    style={{
+                      padding: "7px 12px",
+                      borderRadius: "7px",
+                      border: "1px solid #7f1d1d",
+                      background: "#2a1111",
+                      color: "#f87171",
+                      cursor: loading
+                        ? "not-allowed"
+                        : "pointer",
+                      fontWeight: "600",
+                      fontSize: "0.8rem",
+                    }}
+                    title="Delete this PDF and its extracted data"
+                  >
+                    Delete
+                  </button>
+                </div>
               </div>
             ))}
           </div>

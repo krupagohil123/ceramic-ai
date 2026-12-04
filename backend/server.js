@@ -182,6 +182,62 @@ function mergeExtractedProducts(existingProducts, incomingProducts) {
   return mergedProducts;
 }
 
+function productImagePaths(products) {
+  const paths = new Set();
+  for (const product of products) {
+    for (const image of [
+      product.image,
+      product.product_image,
+      ...(Array.isArray(product.additional_images) ? product.additional_images : []),
+    ]) {
+      if (image) {
+        paths.add(String(image));
+      }
+    }
+  }
+  return paths;
+}
+
+function isFromSourceFile(product, fileName) {
+  return String(product.sourceFile || product.source_pdf || "").trim().toLowerCase()
+    === String(fileName || "").trim().toLowerCase();
+}
+
+// Deletes extracted image files that no remaining product references.
+function deleteUnreferencedImages(candidatePaths, remainingProducts) {
+  const stillUsed = productImagePaths(remainingProducts);
+  const extractedRoot = path.resolve(extractedImagesDir);
+  let deleted = 0;
+  for (const imagePath of candidatePaths) {
+    if (stillUsed.has(imagePath)) {
+      continue;
+    }
+    const absoluteImagePath = path.resolve(__dirname, "..", "ai-service", imagePath);
+    if (!absoluteImagePath.startsWith(`${extractedRoot}${path.sep}`) || !fs.existsSync(absoluteImagePath)) {
+      continue;
+    }
+    try {
+      fs.unlinkSync(absoluteImagePath);
+      deleted++;
+    } catch (imageError) {
+      console.warn(`⚠️ Could not delete image ${imagePath}:`, imageError.message);
+    }
+  }
+  return deleted;
+}
+
+// A re-extracted PDF replaces that PDF's previous products (and their images)
+// instead of being merged with them, so stale or wrong records do not survive.
+function replaceCatalogProducts(existingProducts, fileName, incomingProducts) {
+  const previous = existingProducts.filter((product) => isFromSourceFile(product, fileName));
+  const remaining = existingProducts.filter((product) => !isFromSourceFile(product, fileName));
+  const updated = annotateCrossCatalogSources(
+    mergeExtractedProducts(remaining, mergeExtractedProducts([], incomingProducts))
+  );
+  deleteUnreferencedImages(productImagePaths(previous), updated);
+  return updated;
+}
+
 let extractedProducts = loadExtractedProducts();
 
 app.use(cors());
@@ -312,7 +368,8 @@ async function processPdfWithPython(file) {
         },
         maxContentLength: Infinity,
         maxBodyLength: Infinity,
-        timeout: Number(process.env.AI_EXTRACT_TIMEOUT_MS) || 300000,
+        // Image-only catalogs are OCR'd page by page and can take a few minutes.
+        timeout: Number(process.env.AI_EXTRACT_TIMEOUT_MS) || 900000,
       }
     );
 
@@ -338,6 +395,7 @@ async function processPdfWithPython(file) {
             colour: product.colour ?? product.color ?? null,
             color: product.colour ?? product.color ?? null,
             design: product.design ?? null,
+            series: product.series ?? null,
             thickness: product.thickness ?? null,
             water_absorption: product.water_absorption ?? null,
             price: product.price ?? null,
@@ -596,11 +654,14 @@ app.post("/api/ai-extract", async (req, res) => {
     const combinedProducts = results.flatMap((result) => result.success ? result.products : []);
 
     if (combinedProducts.length > 0) {
-      const mergedProducts = annotateCrossCatalogSources(
-        mergeExtractedProducts(extractedProducts, combinedProducts)
-      );
-      persistExtractedProducts(mergedProducts);
-      extractedProducts = mergedProducts;
+      let updatedProducts = extractedProducts;
+      for (const result of results) {
+        if (result.success && result.products.length > 0) {
+          updatedProducts = replaceCatalogProducts(updatedProducts, result.fileName, result.products);
+        }
+      }
+      persistExtractedProducts(updatedProducts);
+      extractedProducts = updatedProducts;
     }
 
     const successfulCount = results.filter((r) => r.success).length;
@@ -693,15 +754,9 @@ app.post("/api/ai-extract-one", async (req, res) => {
 
     // Save this PDF's products immediately
     if (result.success && result.products.length > 0) {
-      const mergedProducts = annotateCrossCatalogSources(
-        mergeExtractedProducts(
-          extractedProducts,
-          result.products
-        )
-      );
-
-      persistExtractedProducts(mergedProducts);
-      extractedProducts = mergedProducts;
+      const updatedProducts = replaceCatalogProducts(extractedProducts, fileName, result.products);
+      persistExtractedProducts(updatedProducts);
+      extractedProducts = updatedProducts;
     }
 
     console.log(
@@ -763,7 +818,290 @@ app.get("/api/products", (req, res) => {
 // =====================================================
 // CLEAR UPLOADED PDFS API
 // =====================================================
+// =====================================================
+// DELETE SINGLE PDF + ITS EXTRACTED PRODUCTS
+// =====================================================
 
+// =====================================================
+// DELETE SINGLE PDF + ITS PRODUCTS + EXTRACTED IMAGES
+// =====================================================
+
+// =====================================================
+// DELETE SINGLE PDF + ITS PRODUCTS + EXTRACTED IMAGES
+// =====================================================
+
+app.delete("/api/delete-pdf", (req, res) => {
+  try {
+    const fileName = String(req.body?.fileName || "").trim();
+
+    // -------------------------------------------------
+    // 1. Validate original PDF filename
+    // -------------------------------------------------
+    if (
+      !fileName ||
+      path.basename(fileName) !== fileName ||
+      !fileName.toLowerCase().endsWith(".pdf")
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid original PDF filename",
+      });
+    }
+
+    const normalizedSourceFile = fileName.toLowerCase();
+
+    console.log(`🗑️ Deleting single PDF catalog: ${fileName}`);
+
+    // -------------------------------------------------
+    // 2. Find products belonging ONLY to this PDF
+    // -------------------------------------------------
+    const productsToDelete = extractedProducts.filter((product) => {
+      const sourcePdf = String(
+        product.sourceFile ||
+          product.source_pdf ||
+          ""
+      )
+        .trim()
+        .toLowerCase();
+
+      return sourcePdf === normalizedSourceFile;
+    });
+
+    // -------------------------------------------------
+    // 3. Collect images belonging to this PDF
+    // -------------------------------------------------
+    const imagePaths = new Set();
+
+    for (const product of productsToDelete) {
+      const images = [
+        product.image,
+        product.product_image,
+        ...(Array.isArray(product.additional_images)
+          ? product.additional_images
+          : []),
+      ];
+
+      for (const image of images) {
+        if (image) {
+          imagePaths.add(String(image));
+        }
+      }
+    }
+
+    // -------------------------------------------------
+    // 4. Find uploaded physical PDF(s)
+    //
+    // Uploaded files are stored like:
+    // timestamp-uuid-original-name.pdf
+    // -------------------------------------------------
+    const safeOriginalName = fileName.replace(
+      /[^a-zA-Z0-9.-]/g,
+      "_"
+    );
+
+    const uploadedPdfFiles = fs
+      .readdirSync(uploadDir)
+      .filter((storedFile) => {
+        return (
+          storedFile.toLowerCase().endsWith(".pdf") &&
+          storedFile.endsWith(`-${safeOriginalName}`)
+        );
+      });
+
+    // -------------------------------------------------
+    // 5. Delete physical uploaded PDF(s)
+    // -------------------------------------------------
+    let deletedPdfCount = 0;
+
+    for (const storedFile of uploadedPdfFiles) {
+      const pdfPath = path.join(uploadDir, storedFile);
+
+      if (fs.existsSync(pdfPath)) {
+        try {
+          fs.unlinkSync(pdfPath);
+          deletedPdfCount++;
+        } catch (pdfError) {
+          console.warn(
+            `⚠️ Could not delete uploaded PDF ${storedFile}:`,
+            pdfError.message
+          );
+        }
+      }
+    }
+
+    // -------------------------------------------------
+    // 6. Remove ONLY this PDF's products
+    // -------------------------------------------------
+    const remainingProducts = extractedProducts.filter((product) => {
+      const sourcePdf = String(
+        product.sourceFile ||
+          product.source_pdf ||
+          ""
+      )
+        .trim()
+        .toLowerCase();
+
+      return sourcePdf !== normalizedSourceFile;
+    });
+
+    const deletedProducts =
+      extractedProducts.length -
+      remainingProducts.length;
+
+    // -------------------------------------------------
+    // 7. Find images still used by remaining products
+    // -------------------------------------------------
+    const remainingImagePaths = new Set();
+
+    for (const product of remainingProducts) {
+      const images = [
+        product.image,
+        product.product_image,
+        ...(Array.isArray(product.additional_images)
+          ? product.additional_images
+          : []),
+      ];
+
+      for (const image of images) {
+        if (image) {
+          remainingImagePaths.add(String(image));
+        }
+      }
+    }
+
+    // -------------------------------------------------
+    // 8. Delete images no longer used
+    // -------------------------------------------------
+    let deletedImages = 0;
+
+    for (const imagePath of imagePaths) {
+      // Do not delete an image if another product still uses it.
+      if (remainingImagePaths.has(imagePath)) {
+        continue;
+      }
+
+      const absoluteImagePath = path.resolve(
+        __dirname,
+        "..",
+        "ai-service",
+        imagePath
+      );
+
+      const extractedRoot =
+        path.resolve(extractedImagesDir);
+
+      // Security: only delete inside extracted_images
+      if (
+        absoluteImagePath.startsWith(
+          `${extractedRoot}${path.sep}`
+        ) &&
+        fs.existsSync(absoluteImagePath)
+      ) {
+        try {
+          fs.unlinkSync(absoluteImagePath);
+          deletedImages++;
+        } catch (imageError) {
+          console.warn(
+            `⚠️ Could not delete image ${imagePath}:`,
+            imageError.message
+          );
+        }
+      }
+    }
+
+    // -------------------------------------------------
+    // 9. Recalculate cross-catalog source information
+    // -------------------------------------------------
+    const updatedProducts =
+      annotateCrossCatalogSources(
+        remainingProducts
+      );
+
+    // -------------------------------------------------
+    // 10. Save remaining products
+    // -------------------------------------------------
+    persistExtractedProducts(
+      updatedProducts
+    );
+
+    extractedProducts =
+      updatedProducts;
+
+    // -------------------------------------------------
+    // 11. Clear extraction cache for this PDF
+    // -------------------------------------------------
+    for (
+      const [cacheKey, cachedResult]
+      of extractionCache.entries()
+    ) {
+      const cachedProducts =
+        Array.isArray(
+          cachedResult?.products
+        )
+          ? cachedResult.products
+          : [];
+
+      const belongsToDeletedPdf =
+        cachedProducts.some((product) => {
+          const sourcePdf = String(
+            product.sourceFile ||
+              product.source_pdf ||
+              ""
+          )
+            .trim()
+            .toLowerCase();
+
+          return (
+            sourcePdf ===
+            normalizedSourceFile
+          );
+        });
+
+      if (belongsToDeletedPdf) {
+        extractionCache.delete(
+          cacheKey
+        );
+      }
+    }
+
+    console.log(
+      `✅ Deleted ${fileName}: ${deletedProducts} products, ${deletedImages} images, ${deletedPdfCount} uploaded PDF(s)`
+    );
+
+    // -------------------------------------------------
+    // 12. Response
+    // -------------------------------------------------
+    return res.json({
+      success: true,
+      message:
+        "PDF and its extracted data deleted successfully",
+
+      fileName,
+
+      deletedPdf:
+        deletedPdfCount > 0,
+
+      deletedPdfCount,
+
+      deletedProducts,
+
+      deletedImages,
+    });
+
+  } catch (error) {
+    console.error(
+      "❌ Delete single PDF error:",
+      error
+    );
+
+    return res.status(500).json({
+      success: false,
+      message:
+        "Failed to delete PDF",
+      error: error.message,
+    });
+  }
+});
 app.delete("/api/clear", (req, res) => {
   try {
     const files = fs.readdirSync(uploadDir);

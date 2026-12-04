@@ -77,6 +77,90 @@ function Products() {
       setError(err.response?.data?.message || "Failed to clear catalog.");
     }
   };
+// ==========================================
+// Delete single PDF catalog
+// ==========================================
+const handleDeleteCatalog = async (sourceFile) => {
+  if (
+    !window.confirm(
+      `Delete "${sourceFile}" and all products/images extracted from this PDF?`
+    )
+  ) {
+    return;
+  }
+
+  try {
+    const response = await axios.delete(
+      "http://localhost:5000/api/delete-pdf",
+      {
+        data: {
+          fileName: sourceFile,
+        },
+      }
+    );
+
+    if (!response.data.success) {
+      throw new Error(
+        response.data.message || "Failed to delete PDF catalog."
+      );
+    }
+
+    // Remove deleted PDF's products from current page
+    setProducts((prev) =>
+      prev.filter((product) => {
+        const productSource = String(
+          product.source_pdf || product.sourceFile || ""
+        )
+          .trim()
+          .toLowerCase();
+
+        return productSource !== sourceFile.trim().toLowerCase();
+      })
+    );
+
+    setError("");
+
+    alert(
+      `${sourceFile} deleted successfully.\n\n` +
+        `${response.data.deletedProducts || 0} products deleted.\n` +
+        `${response.data.deletedImages || 0} images deleted.`
+    );
+  } catch (err) {
+    console.error("Delete PDF catalog failed:", err);
+
+    setError(
+      err.response?.data?.message ||
+        err.message ||
+        "Failed to delete PDF catalog."
+    );
+  }
+};
+  // Images are served by the backend (different origin), so download via a
+  // blob to keep the product name as the file name.
+  const downloadImage = async (product) => {
+    const image = product.product_image || product.image;
+    if (!image) return;
+    const label = [
+      product.product_name || product.productName || product.sku || product.productCode || "product",
+      product.surface || product.finish,
+      product.size,
+    ].filter(Boolean).join(" - ");
+    const extension = image.split(".").pop() || "jpg";
+    try {
+      const response = await fetch(`http://localhost:5000/${image}`);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${label.replace(/[\\/:*?"<>|]+/g, " ").trim()}.${extension}`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(`Image download failed: ${err.message}`);
+    }
+  };
 
   const filteredProducts = products.filter((product) => {
     const productName = product.product_name || product.productName || "";
@@ -251,10 +335,40 @@ function Products() {
         <div className="catalog-product-groups">
           {Object.entries(groupedProducts).map(([sourceFile, catalogProducts]) => (
             <Fragment key={sourceFile}>
-              <div className="catalog-group-heading">
-                <h3>{sourceFile}</h3>
-                <span>{catalogProducts.length} products</span>
-              </div>
+              <div
+  className="catalog-group-heading"
+  style={{
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: "15px",
+    flexWrap: "wrap",
+  }}
+>
+  <div>
+    <h3>{sourceFile}</h3>
+    <span>{catalogProducts.length} products</span>
+  </div>
+
+  <button
+    type="button"
+    onClick={() => handleDeleteCatalog(sourceFile)}
+    disabled={loading}
+    style={{
+      padding: "8px 14px",
+      borderRadius: "7px",
+      border: "1px solid #7f1d1d",
+      background: "#2a1111",
+      color: "#f87171",
+      cursor: loading ? "not-allowed" : "pointer",
+      fontWeight: "600",
+      fontSize: "0.8rem",
+    }}
+    title={`Delete ${sourceFile}`}
+  >
+    Delete PDF
+  </button>
+</div>
               <div className="product-card-grid">
                 {catalogProducts.map((product, index) => {
                   const image = product.product_image || product.image;
@@ -263,6 +377,7 @@ function Products() {
                   const fields = [
                     ["SKU", sku],
                     ["Collection", displayValue(product.collection)],
+                    ["Series", displayValue(product.series)],
                     ["Floor/Wall", displayValue(product.application)],
                     ["Size", displayValue(product.size)],
                     ["Actual size", displayValue(product.actual_size)],
@@ -306,6 +421,21 @@ function Products() {
                             <strong>{value}</strong>
                           </div>
                         ))}
+                        {image && (
+                          <button
+                            type="button"
+                            className="export-button"
+                            style={{ marginTop: "12px", width: "100%" }}
+                            onClick={() => downloadImage(product)}
+                          >
+                            ↓ Download image
+                          </button>
+                        )}
+                        {!image && product.imageReason && (
+                          <small style={{ display: "block", marginTop: "10px", color: "#9ca3af" }}>
+                            {product.imageReason}
+                          </small>
+                        )}
                       </div>
                     </article>
                   );
